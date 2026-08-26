@@ -45,6 +45,12 @@ AI_COMPLETE_API_KEY=your-api-key
 
 Reload the shell (`source ~/.zshrc` or open a new tab).
 
+### Which model
+
+Use a plain instruction-tuned model. `gemma-4-12B-it` / `gemma-4-31B-it` (MLX 8-bit) are what this plugin is developed against and they do the job well: one command, no preamble, fast enough to feel like tab-completion.
+
+**Reasoning models (Qwen3-style) are not recommended.** They spend hundreds of tokens thinking before the answer, which is exactly the latency this tool exists to avoid, and their chat templates prefill the opening `<think>` tag so a truncated response contains no command at all. The plugin strips a completed reasoning trace and otherwise fails with an error rather than pasting the monologue into your prompt line — but that's damage control, not support. Pick an instruct model instead.
+
 ## Usage
 
 1. Type a free-text intent, e.g. `find all pdfs in the current directory`
@@ -64,7 +70,8 @@ Successful intents are appended to zsh history as `# …` (safe comment if `inte
 
 | Command       | Effect                                      |
 |---------------|---------------------------------------------|
-| `ai-status`   | Show enabled state, endpoint, model, binary |
+| `ai-status`   | Show enabled state, endpoint, model, binary, thinking settings |
+| `ai-debug <intent>` | Run the CLI once with the widget's environment; dumps request + raw response to `$TMPDIR` |
 | `ai-disable`  | Turn off the keybinding behavior            |
 | `ai-enable`   | Turn it back on                             |
 
@@ -75,7 +82,7 @@ export AI_COMPLETE_MODEL=your-model-id
 ./bin/ai-complete "find all pdfs in the current directory"
 ```
 
-Exit codes: `0` clean, `2` success with safety warning (command still on stdout), `1` error.
+Exit codes: `0` clean, `2` emitted with a warning — dangerous pattern, or it doesn't look like a command (still on stdout either way), `1` error.
 
 ## Configuration
 
@@ -88,11 +95,24 @@ Environment / `~/.config/zsh-ai-complete/config.env`:
 | `AI_COMPLETE_API_KEY`  | *(optional)*                    | Bearer token when auth is on               |
 | `AI_COMPLETE_TIMEOUT`  | `30`                            | Seconds                                    |
 | `AI_COMPLETE_HISTORY`  | `8`                             | Recent history lines sent as context       |
+| `AI_COMPLETE_MAX_TOKENS` | `256`                         | Generation cap                             |
 | `AI_COMPLETE_MODE`     | `ghost`                         | `ghost` (preview) or `replace` (direct buffer swap) |
 | `AI_COMPLETE_SAVE_PROMPTS` | `1`                         | Write `# …` intents into zsh history       |
 | `AI_COMPLETE_ENABLED`  | `1`                             | `0` disables the widget                    |
 | `AI_COMPLETE_GHOST_WARN_PREFIX` | `!!! `               | Text prepended to a safety-warn ghost      |
 | `AI_COMPLETE_GHOST_WARN_SUFFIX` | ` !!!`               | Text appended to a safety-warn ghost       |
+
+## Response handling
+
+`lib/response.sh` unwraps what the model wrapped: markdown fences, a trailing sentence of explanation, a completed `<think>…</think>` trace.
+
+If the result still doesn't look like a command — prose, or a reasoning trace that was cut off before it finished — it is **shown anyway, flagged** with the same reverse-video warning ghost the safety patterns use (`looks like prose, not a command`). Nothing is auto-executed, so seeing what the model actually said tells you more than an error message would: you can watch it go wrong instead of guessing. Only a completely empty reply is an error.
+
+`AI_COMPLETE_DEBUG=1` dumps the request payload and raw response to `$TMPDIR/ai-complete-{debug,response}.json`; `ai-debug <intent>` runs the CLI once with the widget's environment.
+
+```bash
+./tests/test_response.sh
+```
 
 ## Safety
 
@@ -112,6 +132,7 @@ Patterns are a curated subset rewritten for bash `[[ =~ ]]`, inspired by **[hard
 zsh-ai-complete.plugin.zsh      # ZLE widget (Oh My Zsh entry point)
 bin/ai-complete                 # bash client
 lib/context.sh                  # cwd / git / history / os
+lib/response.sh                 # reasoning/fence/prose stripping
 lib/safety.sh                   # pattern loader + check
 lib/dangerous.patterns          # curated warn list (bash ERE)
 NOTICE                          # hardstop-patterns attribution (MIT)

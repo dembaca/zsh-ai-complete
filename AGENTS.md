@@ -14,6 +14,9 @@ Talks to any OpenAI-compatible endpoint (default: `http://127.0.0.1:8000/v1`, de
 # Run safety pattern tests (no external deps)
 ./tests/test_safety.sh
 
+# Run response-normalization tests (reasoning traces, fences, prose)
+./tests/test_response.sh
+
 # CLI smoke test (requires a running LLM endpoint)
 AI_COMPLETE_MODEL=your-model ./bin/ai-complete "list pdf files here"
 ```
@@ -27,7 +30,7 @@ The plugin has two layers that communicate only via subprocess + exit code:
 **`bin/ai-complete`** (bash) — the stateless CLI:
 1. Sources `lib/context.sh` to build a context block (cwd, git state, recent history, OS)
 2. Sends a `POST /v1/chat/completions` request via `curl` + `jq`
-3. Sanitizes the response (strips markdown fences, language tags)
+3. Sources `lib/response.sh` to normalize the response (reasoning traces, markdown fences, language tags) and to reject prose
 4. Sources `lib/safety.sh` to pattern-match against `lib/dangerous.patterns`
 5. Exits `0` (clean), `2` (command on stdout but safety warning on stderr), or `1` (error)
 
@@ -42,12 +45,14 @@ The plugin has two layers that communicate only via subprocess + exit code:
 
 **`lib/context.sh`** — pure bash, no side effects; reads `$PWD`, `git`, `$HISTFILE`, `ls`
 
+**`lib/response.sh`** — pure bash string ops, bash 3.2 compatible. Unwraps fences, drops trailing commentary, strips a closed `<think>` trace (including the template-prefill case where only the closing tag appears). Exit `3` means "emitted, but this doesn't look like a command" — the text still goes to stdout and `bin/ai-complete` turns it into an exit-2 warning, so a model going off the rails stays visible. Exit `1` is only for an empty reply. Reasoning models are not a supported setup (see README).
+
 **`lib/dangerous.patterns`** — TSV: `label<TAB>bash-ERE`. Parsed line-by-line in `safety.sh`. Extend this file to add new warn patterns.
 
 ## Key design constraints
 
 - **Ghost text is never auto-run** — `ai-complete-accept-line` only moves the suggestion into `BUFFER`; the user must press Enter again
-- **Safety warns but never blocks** — exit code 2 means "inserted with visual warning", not "rejected"
+- **Safety warns but never blocks** — exit code 2 means "inserted with visual warning", not "rejected". The same applies to a reply that doesn't look like a command: show it flagged, never swallow it
 - **Reentrancy guard** — `_AI_COMPLETE_IN_ORIG` prevents FUNCNEST when other plugins call the same widget names internally
 - **`_ai_complete_wrap` is idempotent** — safe to re-source the plugin (e.g., after `source ~/.zshrc`)
 

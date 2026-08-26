@@ -195,6 +195,28 @@ ai-status() {
   print "  bin:      $AI_COMPLETE_BIN"
 }
 
+# One-shot CLI run with the same environment the widget uses. AI_COMPLETE_API_KEY
+# is deliberately not exported (see config loading), so calling $AI_COMPLETE_BIN
+# by hand gets HTTP 401 — use this instead. Dumps request + raw response.
+ai-debug() {
+  if [[ $# -lt 1 ]]; then
+    print -u2 "usage: ai-debug <intent>"
+    return 1
+  fi
+  AI_COMPLETE_MODEL="${AI_COMPLETE_MODEL:-}" \
+  AI_COMPLETE_ENDPOINT="$AI_COMPLETE_ENDPOINT" \
+  AI_COMPLETE_API_KEY="${AI_COMPLETE_API_KEY:-}" \
+  AI_COMPLETE_TIMEOUT="$AI_COMPLETE_TIMEOUT" \
+  AI_COMPLETE_HISTORY="$AI_COMPLETE_HISTORY" \
+  AI_COMPLETE_MAX_TOKENS="${AI_COMPLETE_MAX_TOKENS:-256}" \
+  AI_COMPLETE_DEBUG=1 \
+  HISTFILE="${HISTFILE:-$HOME/.zsh_history}" \
+    "$AI_COMPLETE_BIN" -- "$*"
+  local rc=$?
+  print -u2 "ai-debug: exit=$rc"
+  return $rc
+}
+
 # Push free-text intent into zsh history as a comment line
 _ai_complete_save_prompt() {
   [[ "$AI_COMPLETE_SAVE_PROMPTS" == "1" ]] || return 0
@@ -362,6 +384,7 @@ ai-complete-widget() {
     AI_COMPLETE_API_KEY="${AI_COMPLETE_API_KEY:-}" \
     AI_COMPLETE_TIMEOUT="$AI_COMPLETE_TIMEOUT" \
     AI_COMPLETE_HISTORY="$AI_COMPLETE_HISTORY" \
+    AI_COMPLETE_MAX_TOKENS="${AI_COMPLETE_MAX_TOKENS:-256}" \
     AI_COMPLETE_LAST_STATUS="$last_status" \
     AI_COMPLETE_LAST_CMD="$last_cmd" \
     AI_COMPLETE_SESSION_CONTEXT="$session_context" \

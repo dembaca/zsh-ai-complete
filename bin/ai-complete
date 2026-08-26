@@ -4,9 +4,10 @@
 # Usage: ai-complete [--] <prompt...>
 #
 # stdout: command only
-# stderr: diagnostics / safety warning label
+# stderr: diagnostics / warning label
 # exit 0: ok (clean)
-# exit 2: ok with safety warning (command still on stdout)
+# exit 2: emitted with a warning — dangerous pattern, or it does not look like
+#         a command at all (either way still on stdout, for the user to judge)
 # exit 1: error
 
 set -euo pipefail
@@ -16,38 +17,24 @@ AI_COMPLETE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$AI_COMPLETE_ROOT/lib/context.sh"
 # shellcheck source=../lib/safety.sh
 source "$AI_COMPLETE_ROOT/lib/safety.sh"
+# shellcheck source=../lib/response.sh
+source "$AI_COMPLETE_ROOT/lib/response.sh"
 
 AI_COMPLETE_ENDPOINT="${AI_COMPLETE_ENDPOINT:-http://127.0.0.1:8000/v1}"
 AI_COMPLETE_TIMEOUT="${AI_COMPLETE_TIMEOUT:-30}"
+AI_COMPLETE_MAX_TOKENS="${AI_COMPLETE_MAX_TOKENS:-256}"
 
 usage() {
   cat <<'EOF'
 Usage: ai-complete [--] <prompt...>
 
 Requires AI_COMPLETE_MODEL. Optional:
-  AI_COMPLETE_ENDPOINT  (default http://127.0.0.1:8000/v1)
-  AI_COMPLETE_API_KEY   (Bearer token if oMLX auth is enabled)
-  AI_COMPLETE_TIMEOUT   (default 30)
-  AI_COMPLETE_HISTORY   (default 8)
+  AI_COMPLETE_ENDPOINT    (default http://127.0.0.1:8000/v1)
+  AI_COMPLETE_API_KEY     (Bearer token if oMLX auth is enabled)
+  AI_COMPLETE_TIMEOUT     (default 30)
+  AI_COMPLETE_HISTORY     (default 8)
+  AI_COMPLETE_MAX_TOKENS  (default 256)
 EOF
-}
-
-ai_complete_sanitize() {
-  local text="$1"
-  # Strip <think>…</think> blocks emitted by reasoning models (Qwen, etc.)
-  text="$(printf '%s' "$text" | sed '/<think>/,/<\/think>/d')"
-  # Trim whitespace
-  text="$(printf '%s' "$text" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  # Strip markdown fences if the model ignored instructions
-  if [[ "$text" == \`\`\`* ]]; then
-    text="$(printf '%s\n' "$text" | sed -e '1{/^```/d;}' -e '${/^```$/d;}')"
-    text="$(printf '%s' "$text" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  fi
-  # Drop a leading language tag line like ```bash already handled; also "bash\ncmd"
-  if [[ "$text" == bash$'\n'* || "$text" == sh$'\n'* || "$text" == zsh$'\n'* ]]; then
-    text="${text#*$'\n'}"
-  fi
-  printf '%s' "$text"
 }
 
 ai_complete_system_prompt() {
@@ -136,10 +123,11 @@ EOF
     --arg model "$AI_COMPLETE_MODEL" \
     --arg system "$(ai_complete_system_prompt)" \
     --arg user "$user_content" \
+    --argjson max_tokens "$AI_COMPLETE_MAX_TOKENS" \
     '{
       model: $model,
       temperature: 0.1,
-      max_tokens: 256,
+      max_tokens: $max_tokens,
       messages: [
         {role: "system", content: $system},
         {role: "user", content: $user}
@@ -192,19 +180,42 @@ EOF
   fi
   rm -f "${tmp}.err"
 
-  local raw
+  if [[ "${AI_COMPLETE_DEBUG:-}" == "1" ]]; then
+    local resp_file="${TMPDIR%/}/ai-complete-response.json"
+    jq . "$tmp" > "$resp_file" 2>/dev/null || cp "$tmp" "$resp_file"
+    printf 'ai-complete: debug response → %s\n' "$resp_file" >&2
+  fi
+
+  local raw finish_reason
   raw="$(jq -er '.choices[0].message.content // empty' "$tmp" 2>/dev/null || true)"
+  finish_reason="$(jq -er '.choices[0].finish_reason // empty' "$tmp" 2>/dev/null || true)"
   if [[ -z "$raw" ]]; then
-    echo "ai-complete: empty model response" >&2
+    echo "ai-complete: empty model response (finish_reason=${finish_reason:-none})" >&2
     exit 1
   fi
 
   local cmd
-  cmd="$(ai_complete_sanitize "$raw")"
-  if [[ -z "$cmd" ]]; then
-    echo "ai-complete: sanitized response empty" >&2
+  set +e
+  cmd="$(ai_complete_extract_command "$raw" 2>"${tmp}.err")"
+  local extract_rc=$?
+  set -e
+
+  # rc 3 = emitted but doesn't look like a command. Still shown, flagged, so the
+  # model going off the rails is visible rather than swallowed by an error.
+  local suspect=""
+  if [[ $extract_rc -eq 3 ]]; then
+    suspect="$(head -n 1 "${tmp}.err" 2>/dev/null || true)"
+    if [[ "$finish_reason" == "length" ]]; then
+      suspect="$suspect, truncated at max_tokens=$AI_COMPLETE_MAX_TOKENS"
+    fi
+  elif [[ $extract_rc -ne 0 || -z "$cmd" ]]; then
+    local reason
+    reason="$(head -n 1 "${tmp}.err" 2>/dev/null || true)"
+    rm -f "${tmp}.err"
+    echo "ai-complete: ${reason:-response contained no command}" >&2
     exit 1
   fi
+  rm -f "${tmp}.err"
 
   local warn_label=""
   set +e
@@ -214,8 +225,10 @@ EOF
 
   printf '%s\n' "$cmd"
 
-  if [[ $safety_rc -eq 2 ]]; then
-    echo "ai-complete: warning: $warn_label" >&2
+  local labels="$suspect"
+  [[ $safety_rc -eq 2 ]] && labels="${labels:+$labels; }$warn_label"
+  if [[ -n "$labels" ]]; then
+    echo "ai-complete: warning: $labels" >&2
     exit 2
   fi
 
