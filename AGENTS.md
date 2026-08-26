@@ -40,7 +40,7 @@ The plugin has two layers that communicate only via subprocess + exit code:
 - Ghost text lives in `POSTDISPLAY`; style applied via `region_highlight`
 - `AI_COMPLETE_MODE=ghost` (default) vs `replace` (direct buffer swap) are both supported
 
-**`lib/context.sh`** — pure bash, no side effects; reads `$PWD`, `git`, `$HISTFILE`, `ls`
+**`lib/context.sh`** — pure bash, no side effects; reads `$PWD`, `git`, `$HISTFILE`, `ls`, and passes through `$AI_COMPLETE_CLIPBOARD` (the plugin reads the clipboard; the CLI never shells out to `pbpaste` itself)
 
 **`lib/dangerous.patterns`** — TSV: `label<TAB>bash-ERE`. Parsed line-by-line in `safety.sh`. Extend this file to add new warn patterns.
 
@@ -50,6 +50,7 @@ The plugin has two layers that communicate only via subprocess + exit code:
 - **Safety warns but never blocks** — exit code 2 means "inserted with visual warning", not "rejected"
 - **Reentrancy guard** — `_AI_COMPLETE_IN_ORIG` prevents FUNCNEST when other plugins call the same widget names internally
 - **`_ai_complete_wrap` is idempotent** — safe to re-source the plugin (e.g., after `source ~/.zshrc`)
+- **Clipboard is read on every trigger** — `_ai_complete_read_clipboard` runs unconditionally when `AI_COMPLETE_USE_CLIPBOARD=1` (the default), so whatever is on the clipboard reaches the endpoint regardless of the typed intent; capped by lines and bytes, opt-out only
 
 ## Configuration
 

@@ -38,11 +38,26 @@ typeset -g AI_COMPLETE_SAVED_CMD=
 typeset -g AI_COMPLETE_CAPTURE_OUTPUT="${AI_COMPLETE_CAPTURE_OUTPUT:-1}"
 typeset -g AI_COMPLETE_CMD_HISTORY="${AI_COMPLETE_CMD_HISTORY:-3}"
 typeset -g AI_COMPLETE_TOTAL_OUTPUT_LINES="${AI_COMPLETE_TOTAL_OUTPUT_LINES:-200}"
+typeset -g AI_COMPLETE_USE_CLIPBOARD="${AI_COMPLETE_USE_CLIPBOARD:-1}"
+typeset -g AI_COMPLETE_CLIPBOARD_MAX_LINES="${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100}"
+typeset -g AI_COMPLETE_CLIPBOARD_MAX_BYTES="${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}"
 typeset -g AI_COMPLETE_DEBUG="${AI_COMPLETE_DEBUG:-}"
 typeset -g AI_COMPLETE_LAST_OUTPUT=
 typeset -ga _AI_COMPLETE_BUF_CMD=()
 typeset -ga _AI_COMPLETE_BUF_EXIT=()
 typeset -ga _AI_COMPLETE_BUF_OUT=()
+
+# Detect clipboard reader once at load. Empty string = no clipboard support.
+typeset -g _AI_COMPLETE_CLIPBOARD_CMD=
+if command -v pbpaste >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="pbpaste"
+elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="wl-paste -n"
+elif command -v xclip >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="xclip -selection clipboard -o"
+elif command -v xsel >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="xsel -b -o"
+fi
 
 typeset -g _AI_COMPLETE_PENDING=0
 typeset -g _AI_COMPLETE_SUGGESTION=
@@ -116,6 +131,21 @@ _ai_complete_buffer_push() {
   }
 }
 
+# Read the system clipboard, capped by lines and bytes. Returns empty on any error
+# or if clipboard support is not available. User opts in to sharing by copying.
+_ai_complete_read_clipboard() {
+  [[ "${AI_COMPLETE_USE_CLIPBOARD:-1}" == "1" ]] || return 0
+  [[ -n "$_AI_COMPLETE_CLIPBOARD_CMD" ]] || return 0
+  local raw
+  raw="$(eval "$_AI_COMPLETE_CLIPBOARD_CMD" 2>/dev/null \
+    | head -n "${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100}" \
+    | head -c "${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}")"
+  # Skip pure whitespace or single-line short strings that look like commands
+  # the user is about to run (avoid feeding the LLM its own last suggestion)
+  [[ -z "${raw//[[:space:]]/}" ]] && return 0
+  printf '%s' "$raw"
+}
+
 # Build the session-history string passed to the LLM.
 # Line budget is shared across all positions using triangular weighting:
 # position 1 = current command (most lines), position N+1 = oldest buffered (fewest).
@@ -184,10 +214,19 @@ ai-status() {
   fi
   local debug="off"
   [[ "${AI_COMPLETE_DEBUG:-}" == "1" ]] && debug="on → ${TMPDIR%/}/ai-complete-debug.json"
+  local clip="off"
+  if [[ "${AI_COMPLETE_USE_CLIPBOARD:-1}" == "1" ]]; then
+    if [[ -n "$_AI_COMPLETE_CLIPBOARD_CMD" ]]; then
+      clip="on via ${_AI_COMPLETE_CLIPBOARD_CMD%% *} (max ${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100} lines / ${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}B)"
+    else
+      clip="unavailable (install pbpaste/wl-paste/xclip/xsel)"
+    fi
+  fi
   print "ai-complete: $enabled"
   print "  mode:     $AI_COMPLETE_MODE"
   print "  prompts:  ${AI_COMPLETE_SAVE_PROMPTS} (# … → history)"
   print "  capture:  $capture"
+  print "  clipboard: $clip"
   print "  debug:    $debug"
   print "  endpoint: $AI_COMPLETE_ENDPOINT"
   print "  model:    $model"
@@ -322,8 +361,9 @@ ai-complete-widget() {
   local intent="$BUFFER"
   local last_status="${AI_COMPLETE_SAVED_STATUS:-0}"
   local last_cmd="${AI_COMPLETE_SAVED_CMD:-}"
-  local session_context
+  local session_context clipboard
   session_context="$(_ai_complete_format_session_context)"
+  clipboard="$(_ai_complete_read_clipboard)"
 
   if [[ "$AI_COMPLETE_ENABLED" != "1" ]]; then
     zle -M "ai-complete: disabled (ai-enable to turn on)"
@@ -365,6 +405,7 @@ ai-complete-widget() {
     AI_COMPLETE_LAST_STATUS="$last_status" \
     AI_COMPLETE_LAST_CMD="$last_cmd" \
     AI_COMPLETE_SESSION_CONTEXT="$session_context" \
+    AI_COMPLETE_CLIPBOARD="$clipboard" \
     AI_COMPLETE_DEBUG="${AI_COMPLETE_DEBUG:-}" \
     HISTFILE="${HISTFILE:-$HOME/.zsh_history}" \
     "$AI_COMPLETE_BIN" -- "$intent" 2>"$tmp_err"
