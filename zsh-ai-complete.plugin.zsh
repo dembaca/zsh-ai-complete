@@ -38,14 +38,26 @@ typeset -g AI_COMPLETE_SAVED_CMD=
 typeset -g AI_COMPLETE_CAPTURE_OUTPUT="${AI_COMPLETE_CAPTURE_OUTPUT:-1}"
 typeset -g AI_COMPLETE_CMD_HISTORY="${AI_COMPLETE_CMD_HISTORY:-3}"
 typeset -g AI_COMPLETE_TOTAL_OUTPUT_LINES="${AI_COMPLETE_TOTAL_OUTPUT_LINES:-200}"
+typeset -g AI_COMPLETE_USE_CLIPBOARD="${AI_COMPLETE_USE_CLIPBOARD:-1}"
+typeset -g AI_COMPLETE_CLIPBOARD_MAX_LINES="${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100}"
+typeset -g AI_COMPLETE_CLIPBOARD_MAX_BYTES="${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}"
 typeset -g AI_COMPLETE_DEBUG="${AI_COMPLETE_DEBUG:-}"
 typeset -g AI_COMPLETE_LAST_OUTPUT=
-typeset -g _AI_COMPLETE_OUTPUT_TMP=
-typeset -g _AI_COMPLETE_SAVED_OUT=
-typeset -g _AI_COMPLETE_SAVED_ERR=
 typeset -ga _AI_COMPLETE_BUF_CMD=()
 typeset -ga _AI_COMPLETE_BUF_EXIT=()
 typeset -ga _AI_COMPLETE_BUF_OUT=()
+
+# Detect clipboard reader once at load. Empty string = no clipboard support.
+typeset -g _AI_COMPLETE_CLIPBOARD_CMD=
+if command -v pbpaste >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="pbpaste"
+elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-paste >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="wl-paste -n"
+elif command -v xclip >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="xclip -selection clipboard -o"
+elif command -v xsel >/dev/null 2>&1; then
+  _AI_COMPLETE_CLIPBOARD_CMD="xsel -b -o"
+fi
 
 typeset -g _AI_COMPLETE_PENDING=0
 typeset -g _AI_COMPLETE_SUGGESTION=
@@ -77,18 +89,18 @@ unset _ai_complete_config_dir
 # So "# …" history entries are harmless if executed
 setopt interactivecomments
 
-# Capture $? + last command after each prompt command (widget-local $? is unreliable)
+# Capture $? + last command, then snapshot terminal output via tmux.
+# tmux capture-pane reads from the tmux buffer — no FD redirection, so
+# isatty() is unaffected: vim, less, colors, and interactive programs all work.
+# Non-tmux sessions get command+exit context without output.
 _ai_complete_precmd() {
   AI_COMPLETE_SAVED_STATUS=$?
   AI_COMPLETE_SAVED_CMD="${$(fc -ln -1 2>/dev/null)##[[:space:]]#}"
-  # Restore stdout/stderr redirected by _ai_complete_preexec_capture.
-  # Closing the old write-end of the tee pipe here signals EOF to tee;
-  # by the time the user types and triggers the widget, tee has finished.
-  if [[ -n "${_AI_COMPLETE_SAVED_OUT:-}" ]]; then
-    exec 1>&"${_AI_COMPLETE_SAVED_OUT}" 2>&"${_AI_COMPLETE_SAVED_ERR}"
-    exec {_AI_COMPLETE_SAVED_OUT}>&- {_AI_COMPLETE_SAVED_ERR}>&-
-    _AI_COMPLETE_SAVED_OUT=
-    _AI_COMPLETE_SAVED_ERR=
+  AI_COMPLETE_LAST_OUTPUT=
+  if [[ "${AI_COMPLETE_CAPTURE_OUTPUT:-1}" == "1" && -n "${TMUX:-}" ]]; then
+    AI_COMPLETE_LAST_OUTPUT="$(tmux capture-pane -p \
+      -S "-${AI_COMPLETE_TOTAL_OUTPUT_LINES:-200}" 2>/dev/null \
+      | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\r')"
   fi
   # Fresh prompt: drop any leftover ghost
   _ai_complete_clear_ghost
@@ -96,29 +108,14 @@ _ai_complete_precmd() {
 precmd_functions=(${precmd_functions:#_ai_complete_precmd})
 precmd_functions=(_ai_complete_precmd ${precmd_functions[@]})
 
-# Tee stdout+stderr through a temp file so the widget can include last output.
-# preexec runs after ZLE, before the command — safe to redirect here.
-# Also commits the previous command's output to the rolling buffer; by the time
-# preexec fires for the next command, the previous tee is definitely done.
-_ai_complete_preexec_capture() {
+# Commit the just-completed command into the rolling buffer before the next one runs.
+_ai_complete_preexec_commit() {
   [[ "${AI_COMPLETE_CAPTURE_OUTPUT:-1}" == "1" ]] || return 0
-  # Previous command's temp file is safe to read now (tee exited after precmd closed the pipe)
-  if [[ -n "${_AI_COMPLETE_OUTPUT_TMP:-}" && -f "$_AI_COMPLETE_OUTPUT_TMP" ]]; then
-    local _prev_out
-    _prev_out="$(cat "$_AI_COMPLETE_OUTPUT_TMP" 2>/dev/null \
-      | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\r')"
-    _ai_complete_buffer_push "$AI_COMPLETE_SAVED_CMD" "$AI_COMPLETE_SAVED_STATUS" "$_prev_out"
-    rm -f "$_AI_COMPLETE_OUTPUT_TMP"
-    _AI_COMPLETE_OUTPUT_TMP=
-  fi
-  local tmp
-  tmp="$(mktemp 2>/dev/null)" || return 0
-  _AI_COMPLETE_OUTPUT_TMP="$tmp"
-  exec {_AI_COMPLETE_SAVED_OUT}>&1 {_AI_COMPLETE_SAVED_ERR}>&2
-  exec 1> >(tee -a "$_AI_COMPLETE_OUTPUT_TMP" >&"${_AI_COMPLETE_SAVED_OUT}") 2>&1
+  [[ -n "${AI_COMPLETE_SAVED_CMD:-}" ]] || return 0
+  _ai_complete_buffer_push "$AI_COMPLETE_SAVED_CMD" "$AI_COMPLETE_SAVED_STATUS" "$AI_COMPLETE_LAST_OUTPUT"
 }
-preexec_functions=(${preexec_functions:#_ai_complete_preexec_capture})
-preexec_functions=(_ai_complete_preexec_capture ${preexec_functions[@]})
+preexec_functions=(${preexec_functions:#_ai_complete_preexec_commit})
+preexec_functions=(_ai_complete_preexec_commit ${preexec_functions[@]})
 
 # Push one entry onto the front of the rolling buffer; trim to AI_COMPLETE_CMD_HISTORY depth.
 _ai_complete_buffer_push() {
@@ -134,15 +131,19 @@ _ai_complete_buffer_push() {
   }
 }
 
-# Read the current command's captured output (lazy — tee is done by the time the
-# user types an intent and hits the keybinding). Leaves AI_COMPLETE_LAST_OUTPUT
-# unchanged if there is no new capture file (re-triggering the widget reuses it).
-_ai_complete_read_last_output() {
-  [[ -n "${_AI_COMPLETE_OUTPUT_TMP:-}" && -f "$_AI_COMPLETE_OUTPUT_TMP" ]] || return 0
-  AI_COMPLETE_LAST_OUTPUT="$(cat "$_AI_COMPLETE_OUTPUT_TMP" 2>/dev/null \
-    | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\r')"
-  rm -f "$_AI_COMPLETE_OUTPUT_TMP"
-  _AI_COMPLETE_OUTPUT_TMP=
+# Read the system clipboard, capped by lines and bytes. Returns empty on any error
+# or if clipboard support is not available. User opts in to sharing by copying.
+_ai_complete_read_clipboard() {
+  [[ "${AI_COMPLETE_USE_CLIPBOARD:-1}" == "1" ]] || return 0
+  [[ -n "$_AI_COMPLETE_CLIPBOARD_CMD" ]] || return 0
+  local raw
+  raw="$(eval "$_AI_COMPLETE_CLIPBOARD_CMD" 2>/dev/null \
+    | head -n "${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100}" \
+    | head -c "${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}")"
+  # Skip pure whitespace or single-line short strings that look like commands
+  # the user is about to run (avoid feeding the LLM its own last suggestion)
+  [[ -z "${raw//[[:space:]]/}" ]] && return 0
+  printf '%s' "$raw"
 }
 
 # Build the session-history string passed to the LLM.
@@ -204,13 +205,28 @@ ai-status() {
   local enabled="off"
   [[ "$AI_COMPLETE_ENABLED" == "1" ]] && enabled="on"
   local capture="off"
-  [[ "${AI_COMPLETE_CAPTURE_OUTPUT:-1}" == "1" ]] && capture="on (${AI_COMPLETE_CMD_HISTORY:-3} cmds, ${AI_COMPLETE_TOTAL_OUTPUT_LINES:-200} lines total, triangular)"
+  if [[ "${AI_COMPLETE_CAPTURE_OUTPUT:-1}" == "1" ]]; then
+    if [[ -n "${TMUX:-}" ]]; then
+      capture="on via tmux (${AI_COMPLETE_CMD_HISTORY:-3} cmds, ${AI_COMPLETE_TOTAL_OUTPUT_LINES:-200} lines, triangular)"
+    else
+      capture="cmd+exit only (no tmux — output capture unavailable)"
+    fi
+  fi
   local debug="off"
   [[ "${AI_COMPLETE_DEBUG:-}" == "1" ]] && debug="on → ${TMPDIR%/}/ai-complete-debug.json"
+  local clip="off"
+  if [[ "${AI_COMPLETE_USE_CLIPBOARD:-1}" == "1" ]]; then
+    if [[ -n "$_AI_COMPLETE_CLIPBOARD_CMD" ]]; then
+      clip="on via ${_AI_COMPLETE_CLIPBOARD_CMD%% *} (max ${AI_COMPLETE_CLIPBOARD_MAX_LINES:-100} lines / ${AI_COMPLETE_CLIPBOARD_MAX_BYTES:-4096}B)"
+    else
+      clip="unavailable (install pbpaste/wl-paste/xclip/xsel)"
+    fi
+  fi
   print "ai-complete: $enabled"
   print "  mode:     $AI_COMPLETE_MODE"
   print "  prompts:  ${AI_COMPLETE_SAVE_PROMPTS} (# … → history)"
   print "  capture:  $capture"
+  print "  clipboard: $clip"
   print "  debug:    $debug"
   print "  endpoint: $AI_COMPLETE_ENDPOINT"
   print "  model:    $model"
@@ -345,9 +361,9 @@ ai-complete-widget() {
   local intent="$BUFFER"
   local last_status="${AI_COMPLETE_SAVED_STATUS:-0}"
   local last_cmd="${AI_COMPLETE_SAVED_CMD:-}"
-  _ai_complete_read_last_output
-  local session_context
+  local session_context clipboard
   session_context="$(_ai_complete_format_session_context)"
+  clipboard="$(_ai_complete_read_clipboard)"
 
   if [[ "$AI_COMPLETE_ENABLED" != "1" ]]; then
     zle -M "ai-complete: disabled (ai-enable to turn on)"
@@ -389,6 +405,7 @@ ai-complete-widget() {
     AI_COMPLETE_LAST_STATUS="$last_status" \
     AI_COMPLETE_LAST_CMD="$last_cmd" \
     AI_COMPLETE_SESSION_CONTEXT="$session_context" \
+    AI_COMPLETE_CLIPBOARD="$clipboard" \
     AI_COMPLETE_DEBUG="${AI_COMPLETE_DEBUG:-}" \
     HISTFILE="${HISTFILE:-$HOME/.zsh_history}" \
     "$AI_COMPLETE_BIN" -- "$intent" 2>"$tmp_err"

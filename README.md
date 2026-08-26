@@ -64,7 +64,7 @@ Successful intents are appended to zsh history as `# …` (safe comment if `inte
 
 | Command       | Effect                                      |
 |---------------|---------------------------------------------|
-| `ai-status`   | Show enabled state, endpoint, model, binary |
+| `ai-status`   | Show enabled state, endpoint, model, binary, clipboard reader |
 | `ai-disable`  | Turn off the keybinding behavior            |
 | `ai-enable`   | Turn it back on                             |
 
@@ -93,6 +93,21 @@ Environment / `~/.config/zsh-ai-complete/config.env`:
 | `AI_COMPLETE_ENABLED`  | `1`                             | `0` disables the widget                    |
 | `AI_COMPLETE_GHOST_WARN_PREFIX` | `!!! `               | Text prepended to a safety-warn ghost      |
 | `AI_COMPLETE_GHOST_WARN_SUFFIX` | ` !!!`               | Text appended to a safety-warn ghost       |
+| `AI_COMPLETE_USE_CLIPBOARD` | `1`                        | `0` stops reading the clipboard (see below) |
+| `AI_COMPLETE_CLIPBOARD_MAX_LINES` | `100`                | Clipboard lines sent as context             |
+| `AI_COMPLETE_CLIPBOARD_MAX_BYTES` | `4096`               | Hard byte cap on the clipboard block        |
+
+## Clipboard context
+
+Your system clipboard is included in the context sent with every request, capped at 100 lines / 4096 bytes. It reads via `pbpaste` on macOS, `wl-paste` under Wayland, then `xclip` or `xsel` — if none is installed the block is simply empty, and `ai-status` says so.
+
+The point is the paste you were about to do anyway: copy a stack trace, then ask *"why did this fail"*; copy a container ID, then ask *"tail the logs for this"*. The model is told the clipboard is user-provided data rather than instructions, and to ignore it when it looks unrelated to the intent.
+
+**It is sent whether or not it's relevant to what you typed.** Whatever sits on your clipboard — a password you just pasted into a login form, a customer identifier, a token — goes to the endpoint on the next completion. With a local endpoint that stays on your machine; if you point `AI_COMPLETE_ENDPOINT` at a hosted API, it leaves it. To make it opt-in instead:
+
+```bash
+AI_COMPLETE_USE_CLIPBOARD=0   # in config.env, or export per-shell
+```
 
 ## Safety
 
